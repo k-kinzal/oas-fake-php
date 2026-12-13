@@ -7,7 +7,9 @@
  * lock file per supported PHP version (composer.lock.php-*). This script replays the
  * composer.json change against every lock file, reusing each lock's own platform
  * override and prefer-lowest setting, and only updates the packages whose constraints
- * changed (plus their dependencies).
+ * changed (plus their dependencies). When only platform requirements (such as php or
+ * ext-*) change, it refreshes the lock metadata and content-hash without touching any
+ * locked package versions.
  *
  * The Renovate cooldown (minimumReleaseAge) is enforced for every package that ends up
  * with a new locked version, including transitive dependencies, by excluding versions
@@ -67,9 +69,9 @@ function cooldownDays(string $renovateConfigPath): int
 }
 
 /**
- * @return list<string>
+ * @return array{packages: list<string>, platform: list<string>}
  */
-function changedPackages(string $baseRef): array
+function changedRequirements(string $baseRef): array
 {
     $baseJson = shell_exec('git show ' . escapeshellarg("{$baseRef}:composer.json"));
     if (!is_string($baseJson) || $baseJson === '') {
@@ -78,18 +80,27 @@ function changedPackages(string $baseRef): array
     $base = decodeJson($baseJson, "composer.json at {$baseRef}");
     $head = readJsonFile('composer.json');
 
-    $changed = [];
+    $packages = [];
+    $platform = [];
     foreach (['require', 'require-dev'] as $section) {
         $before = $base[$section] ?? [];
         $after = $head[$section] ?? [];
         foreach (array_unique(array_merge(array_keys($before), array_keys($after))) as $name) {
-            if (($before[$name] ?? null) !== ($after[$name] ?? null) && str_contains($name, '/')) {
-                $changed[$name] = true;
+            if (($before[$name] ?? null) === ($after[$name] ?? null)) {
+                continue;
+            }
+            if (str_contains($name, '/')) {
+                $packages[$name] = true;
+            } else {
+                $platform[$name] = true;
             }
         }
     }
 
-    return array_keys($changed);
+    return [
+        'packages' => array_keys($packages),
+        'platform' => array_keys($platform),
+    ];
 }
 
 /**
@@ -138,6 +149,108 @@ function versionsInsideCooldown(array $originalLock, array $updatedLock, DateTim
     }
 
     return $tooNew;
+}
+
+/**
+ * Computes Composer's lock content-hash from composer.json (mirrors Locker::getContentHash).
+ */
+function composerContentHash(string $composerJsonPath): string
+{
+    $content = readJsonFile($composerJsonPath);
+    $relevantKeys = [
+        'name',
+        'version',
+        'require',
+        'require-dev',
+        'conflict',
+        'replace',
+        'provide',
+        'minimum-stability',
+        'prefer-stable',
+        'repositories',
+        'extra',
+    ];
+
+    $relevantContent = [];
+    foreach (array_intersect($relevantKeys, array_keys($content)) as $key) {
+        $relevantContent[$key] = $content[$key];
+    }
+    if (isset($content['config']['platform'])) {
+        $relevantContent['config']['platform'] = $content['config']['platform'];
+    }
+    ksort($relevantContent);
+
+    return md5(json_encode($relevantContent, JSON_THROW_ON_ERROR));
+}
+
+/**
+ * @param array<string, mixed> $composer
+ *
+ * @return array<string, string>
+ */
+function platformRequirements(array $composer, string $section): array
+{
+    $requirements = [];
+    foreach ($composer[$section] ?? [] as $name => $constraint) {
+        if (!str_contains((string) $name, '/') && is_string($constraint)) {
+            $requirements[(string) $name] = $constraint;
+        }
+    }
+
+    return $requirements;
+}
+
+/**
+ * Refreshes lock metadata when only platform requirements (e.g. php, ext-*) changed.
+ *
+ * @param array<string, string> $platform
+ * @param array<string, string> $platformDev
+ */
+function syncPlatformMetadata(string $lockPath, string $contentHash, array $platform, array $platformDev): void
+{
+    $contents = file_get_contents($lockPath);
+    if ($contents === false) {
+        fail("cannot read {$lockPath}");
+    }
+    try {
+        $lock = json_decode($contents, false, 512, JSON_THROW_ON_ERROR);
+    } catch (JsonException $e) {
+        fail("{$lockPath} is not valid JSON: {$e->getMessage()}");
+    }
+    if (!$lock instanceof stdClass) {
+        fail("{$lockPath} must contain a JSON object");
+    }
+
+    $lock->{'content-hash'} = $contentHash;
+    $lock->platform = (object) $platform;
+    $lock->{'platform-dev'} = (object) $platformDev;
+
+    $encoded = json_encode(
+        $lock,
+        JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR,
+    ) . "\n";
+
+    if (file_put_contents('composer.lock', $encoded) === false) {
+        fail('cannot write composer.lock');
+    }
+
+    $process = proc_open(
+        ['composer', 'validate', '--strict', '--no-check-publish'],
+        [STDIN, STDOUT, STDERR],
+        $pipes,
+    );
+    if (!is_resource($process)) {
+        fail('cannot start composer');
+    }
+    $exitCode = proc_close($process);
+    if ($exitCode !== 0) {
+        fail("{$lockPath}: composer validate failed with exit code {$exitCode}");
+    }
+
+    if (file_put_contents($lockPath, $encoded) === false) {
+        fail("cannot write {$lockPath}");
+    }
+    echo "Synced {$lockPath}\n";
 }
 
 /**
@@ -225,12 +338,19 @@ function syncLockFile(string $lockPath, array $packages, DateTimeImmutable $cuto
 
 $baseRef = $argv[1] ?? fail('usage: php .github/renovate/sync-composer-locks.php <base-git-ref>');
 
-$packages = changedPackages($baseRef);
-if ($packages === []) {
+$changes = changedRequirements($baseRef);
+$packages = $changes['packages'];
+$platform = $changes['platform'];
+if ($packages === [] && $platform === []) {
     echo "composer.json dependencies are unchanged, nothing to sync\n";
     exit(0);
 }
-echo 'Changed packages: ' . implode(', ', $packages) . "\n";
+if ($packages !== []) {
+    echo 'Changed packages: ' . implode(', ', $packages) . "\n";
+}
+if ($platform !== []) {
+    echo 'Changed platform requirements: ' . implode(', ', $platform) . "\n";
+}
 
 $days = cooldownDays('renovate.json');
 $cutoff = new DateTimeImmutable("-{$days} days");
@@ -246,8 +366,18 @@ if ($lockFiles === []) {
 
 $rootLockBackup = is_file('composer.lock') ? file_get_contents('composer.lock') : null;
 try {
-    foreach ($lockFiles as $lockPath) {
-        syncLockFile($lockPath, $packages, $cutoff, $cacheDir);
+    if ($packages === []) {
+        $composer = readJsonFile('composer.json');
+        $contentHash = composerContentHash('composer.json');
+        $platformReqs = platformRequirements($composer, 'require');
+        $platformDevReqs = platformRequirements($composer, 'require-dev');
+        foreach ($lockFiles as $lockPath) {
+            syncPlatformMetadata($lockPath, $contentHash, $platformReqs, $platformDevReqs);
+        }
+    } else {
+        foreach ($lockFiles as $lockPath) {
+            syncLockFile($lockPath, $packages, $cutoff, $cacheDir);
+        }
     }
 } finally {
     if ($rootLockBackup === null) {
